@@ -10,11 +10,12 @@ upsert(eventTime, receivedAt, optional value)
 terminal(eventTime, receivedAt, optional reason)
 ```
 
-The ordering decision uses only `kind` and `eventTime`. Arrival time, payload,
-reason, and operation ID do not move a watermark.
+A record can also carry a non-negative safe integer producer sequence. The
+first sequenced event must pass the event-time rules for the current record.
+Once a sequence is stored, only a greater sequence can advance that key, even
+if the producer clock moves backwards.
 
-The policy can be viewed as event-time ordering plus a terminal rank at equal
-time. Equal upserts are refreshable. Equal terminals and equal upserts behind a
+For a record without a sequence, kind breaks event-time ties. Equal upserts are refreshable. Equal terminals and equal upserts behind a
 terminal are blocked.
 
 ## Atomic provider contract
@@ -32,7 +33,7 @@ uses one Lua invocation.
 
 `operationId` is scoped to the current key record. A versioned SHA-256
 fingerprint covers kind, event time, value presence and encoded content, and
-reason presence and content. A matching ID and fingerprint is a replay; any
+reason presence and content. When supplied, the sequence is included. A matching ID and fingerprint is a replay; any
 identity mismatch is a conflict. `receivedAt` is excluded because a retry may
 receive a new server-clock value without changing the source operation. Once a
 newer transition replaces the record, the provider does not retain historical
@@ -55,7 +56,9 @@ time, received time, operation presence and fingerprint, value presence and
 encoded value, and reason presence and content. Separate presence fields
 preserve distinctions such as an absent reason versus an empty reason. One key
 permits atomic execution in standalone and clustered Redis without a cross-slot
-operation.
+operation. Sequenced records use the schema marker `2:sequence` and store
+the sequence as a decimal string. Older readers reject that marker. Records
+without a sequence keep the original schema marker and fingerprint format.
 
 Logical keys are base64url-encoded from UTF-8 inside a Redis hash tag. Keys,
 operation IDs, reasons, prefixes, and custom codec output must be well-formed

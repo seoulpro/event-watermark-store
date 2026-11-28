@@ -18,9 +18,22 @@ const REDIS_SCHEMA_VERSION = "2";
 const REDIS_TRANSITION_PROTOCOL = "event-watermark-store:transition:2";
 const REDIS_READ_PROTOCOL = "event-watermark-store:read:2";
 
+// A distinct schema marker makes an older timestamp-only writer fail closed.
+const sequenceSchemaLua = `
+local sequence_schema = schema .. ":sequence"
+local function valid_sequence(raw)
+  return string.match(raw, "^%d+$") ~= nil and tonumber(raw) <= 9007199254740991
+end
+local function valid_schema(stored_schema, raw)
+  if stored_schema == schema then return raw == "" end
+  return stored_schema == sequence_schema and valid_sequence(raw)
+end
+`;
+
 const REDIS_TRANSITION_SCRIPT = `
 local protocol = "event-watermark-store:transition:2"
 local schema = "2"
+${sequenceSchemaLua}
 local record_key = KEYS[1]
 local requested_kind = ARGV[1]
 local requested_time_raw = ARGV[2]
@@ -36,6 +49,10 @@ local value_present = ARGV[9]
 local encoded_value = ARGV[10]
 local reason_present = ARGV[11]
 local reason = ARGV[12]
+local requested_sequence = ARGV[13] or ""
+if requested_sequence ~= "" and not valid_sequence(requested_sequence) then
+  return redis.error_reply("invalid sequence")
+end
 
 local function type_name(reply)
   if type(reply) == "table" then
@@ -103,6 +120,7 @@ end
 local exists = current_type == "hash"
 local current_kind = ""
 local current_time_raw = ""
+local current_sequence = ""
 local current_time = nil
 local current_operation_present = "0"
 local current_operation_id = ""
@@ -123,7 +141,8 @@ if exists then
   current_time = tonumber(current_time_raw)
   local current_received = tonumber(current_received_raw)
 
-  if current_schema ~= schema then
+  current_sequence = redis.call("HGET", record_key, "sequence") or ""
+  if not valid_schema(current_schema, current_sequence) then
     return corrupt("schema")
   end
   if current_kind ~= "upsert" and current_kind ~= "terminal" then
@@ -167,22 +186,27 @@ if exists and operation_present == "1" and current_operation_present == "1"
   and operation_id == current_operation_id then
   if operation_fingerprint ~= current_operation_fingerprint
     or requested_kind ~= current_kind or requested_time ~= current_time then
-    return {protocol, "operation-conflict", current_kind, current_time_raw, current_kind, current_time_raw}
+    return {protocol, "operation-conflict", current_kind, current_time_raw, current_kind, current_time_raw, current_sequence, current_sequence}
   end
-  return {protocol, "replayed", current_kind, current_time_raw, current_kind, current_time_raw}
-end
-
-if exists and current_kind == "terminal" and requested_time <= current_time then
-  return {protocol, "blocked-by-terminal", current_kind, current_time_raw, current_kind, current_time_raw}
-end
-if exists and requested_time < current_time then
-  return {protocol, "stale", current_kind, current_time_raw, current_kind, current_time_raw}
+  return {protocol, "replayed", current_kind, current_time_raw, current_kind, current_time_raw, current_sequence, current_sequence}
 end
 
 local outcome = "applied"
-if exists and current_kind == "upsert" and requested_kind == "upsert"
-  and requested_time == current_time then
-  outcome = "refreshed"
+if current_sequence ~= "" then
+  if requested_sequence == "" or tonumber(requested_sequence) <= tonumber(current_sequence) then
+    outcome = current_kind == "terminal" and "blocked-by-terminal" or "stale"
+  end
+elseif exists then
+  if current_kind == "terminal" and requested_time <= current_time then
+    outcome = "blocked-by-terminal"
+  elseif requested_time < current_time then
+    outcome = "stale"
+  elseif current_kind == "upsert" and requested_kind == "upsert" and requested_time == current_time then
+    outcome = "refreshed"
+  end
+end
+if outcome == "stale" or outcome == "blocked-by-terminal" then
+  return {protocol, outcome, current_kind, current_time_raw, current_kind, current_time_raw, current_sequence, current_sequence}
 end
 
 local before_kind = current_kind
@@ -191,7 +215,7 @@ redis.call("DEL", record_key)
 redis.call(
   "HSET",
   record_key,
-  "schema", schema,
+  "schema", requested_sequence ~= "" and sequence_schema or schema,
   "kind", requested_kind,
   "event_time", requested_time_raw,
   "received_at", received_at_raw,
@@ -204,6 +228,8 @@ redis.call(
   "reason", reason
 )
 
+if requested_sequence ~= "" then redis.call("HSET", record_key, "sequence", requested_sequence) end
+
 local ttl = state_ttl
 if requested_kind == "terminal" then
   ttl = terminal_ttl
@@ -214,12 +240,13 @@ else
   redis.call("EXPIRE", record_key, ttl)
 end
 
-return {protocol, outcome, before_kind, before_time_raw, requested_kind, requested_time_raw}
+return {protocol, outcome, before_kind, before_time_raw, requested_kind, requested_time_raw, current_sequence, requested_sequence}
 `;
 
 const REDIS_READ_SCRIPT = `
 local protocol = "event-watermark-store:read:2"
 local schema = "2"
+${sequenceSchemaLua}
 local record_key = KEYS[1]
 
 local function type_name(reply)
@@ -261,7 +288,8 @@ local encoded_value = redis.call("HGET", record_key, "value") or ""
 local reason_present = redis.call("HGET", record_key, "reason_present") or ""
 local reason = redis.call("HGET", record_key, "reason") or ""
 
-if current_schema ~= schema then
+local sequence = redis.call("HGET", record_key, "sequence") or ""
+if not valid_schema(current_schema, sequence) then
   return corrupt("schema")
 end
 if kind ~= "upsert" and kind ~= "terminal" then
@@ -313,7 +341,8 @@ return {
   value_present,
   encoded_value,
   reason_present,
-  reason
+  reason,
+  sequence
 }
 `;
 
@@ -362,14 +391,25 @@ const parseFinite = (value, label) => {
   return number;
 };
 
-const parseWatermark = (kindValue, timeValue, label) => {
+const sequenceFields = (value) => {
+  if (value === undefined) return {};
+  const text = toText(value, "sequence");
+  if (text === "") return {};
+  const sequence = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(sequence)) {
+    throw new ProviderContractError("Invalid Redis sequence");
+  }
+  return { sequence };
+};
+
+const parseWatermark = (kindValue, timeValue, label, sequence) => {
   const kind = toText(kindValue, `${label}.kind`);
   const timeText = toText(timeValue, `${label}.eventTime`);
   if (kind === "" && timeText === "") return null;
   if (kind !== "upsert" && kind !== "terminal") {
     throw new ProviderContractError(`${label}.kind is invalid`);
   }
-  return Object.freeze({ kind, eventTime: parseFinite(timeText, `${label}.eventTime`) });
+  return Object.freeze({ kind, eventTime: parseFinite(timeText, `${label}.eventTime`), ...sequenceFields(sequence) });
 };
 
 const defaultEncode = (value) => {
@@ -455,6 +495,7 @@ const createRedisEventWatermarkProvider = ({
           encodedValue,
           command.reason === undefined ? "0" : "1",
           command.reason ?? "",
+          ...(command.sequence === undefined ? [] : [String(command.sequence)]),
         ],
       }),
       "transition response"
@@ -480,8 +521,8 @@ const createRedisEventWatermarkProvider = ({
       throw new ProviderContractError(`Unsupported Redis transition status: ${status}`);
     }
 
-    const previous = parseWatermark(response[2], response[3], "previous");
-    const current = parseWatermark(response[4], response[5], "current");
+    const previous = parseWatermark(response[2], response[3], "previous", response[6]);
+    const current = parseWatermark(response[4], response[5], "current", response[7]);
     if (current === null) throw new ProviderContractError("Redis transition omitted current watermark");
     const accepted = status === "applied" || status === "refreshed" || status === "replayed";
     const changed = status === "applied" || status === "refreshed";
@@ -515,6 +556,7 @@ const createRedisEventWatermarkProvider = ({
       kind,
       eventTime: parseFinite(response[3], "record.eventTime"),
       receivedAt: parseFinite(response[4], "record.receivedAt"),
+      ...sequenceFields(response[11]),
     };
 
     const operationPresent = toText(response[5], "record.operationPresent");

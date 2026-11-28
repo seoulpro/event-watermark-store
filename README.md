@@ -25,6 +25,17 @@ Each key is absent, active at an event time, or terminal at an event time.
 Terminal therefore wins an equal-time race regardless of which receiver
 executes first. A later upsert can intentionally resume the key.
 
+To opt a key into sequence ordering, include a non-negative safe integer
+`sequence` on a transition. The first sequenced transition must pass the
+existing timestamp rules. Once accepted, only a strictly higher sequence
+can advance that key, even when its event time moves backwards. Missing or
+equal sequences cannot replace the current record. An exact operation ID
+retry still replays. Expiry removes both the record and its sequence.
+
+Upgrade every Redis writer before sending sequences. Timestamp-only hashes
+retain schema `2`; sequenced hashes use `2:sequence` so an older writer
+rejects them. Use a separate key for a producer that restarts its counter.
+
 ## Install
 
 ```sh
