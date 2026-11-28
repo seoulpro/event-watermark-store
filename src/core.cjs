@@ -71,10 +71,19 @@ const requireFiniteNumber = (value, label) => {
   return value;
 };
 
+const sequenceFields = (sequence) => {
+  if (sequence === undefined) return {};
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    throw new TypeError("sequence must be a non-negative safe integer");
+  }
+  return { sequence };
+};
+
 const normalizeWatermark = (value, label) => {
   if (value === null) return null;
   const input = requireObject(value, label);
   return Object.freeze({
+    ...sequenceFields(input.sequence),
     kind: requireKind(input.kind, `${label}.kind`),
     eventTime: requireFiniteNumber(input.eventTime, `${label}.eventTime`),
   });
@@ -84,7 +93,8 @@ const sameWatermark = (left, right) =>
   left !== null &&
   right !== null &&
   left.kind === right.kind &&
-  left.eventTime === right.eventTime;
+  left.eventTime === right.eventTime &&
+  left.sequence === right.sequence;
 
 const decideTransition = ({ current = null, incoming } = {}) => {
   const previous = normalizeWatermark(current, "current");
@@ -92,6 +102,10 @@ const decideTransition = ({ current = null, incoming } = {}) => {
   if (next === null) throw new TypeError("incoming must be a watermark");
 
   if (previous === null) return "applied";
+  if (previous.sequence !== undefined) {
+    if (next.sequence !== undefined && next.sequence > previous.sequence) return "applied";
+    return previous.kind === "terminal" ? "blocked-by-terminal" : "stale";
+  }
   if (previous.kind === "terminal" && next.eventTime <= previous.eventTime) {
     return "blocked-by-terminal";
   }
@@ -143,6 +157,7 @@ const normalizeTransition = (input, clock) => {
   return Object.freeze({
     key,
     kind,
+    ...sequenceFields(candidate.sequence),
     eventTime,
     receivedAt,
     valuePresent,
@@ -172,8 +187,7 @@ const normalizeResult = (result, command) => {
   }
 
   if (flags.accepted) {
-    const expected = Object.freeze({ kind: command.kind, eventTime: command.eventTime });
-    if (!sameWatermark(current, expected)) {
+    if (!sameWatermark(current, command)) {
       throw new ProviderContractError("Accepted transition did not produce the requested watermark");
     }
   }
@@ -185,7 +199,7 @@ const normalizeResult = (result, command) => {
   } else {
     const expectedStatus = decideTransition({
       current: previous,
-      incoming: { kind: command.kind, eventTime: command.eventTime },
+      incoming: command,
     });
     if (output.status !== expectedStatus) {
       throw new ProviderContractError(
@@ -223,6 +237,7 @@ const normalizeStoredRecord = (record, key) => {
   const input = requireObject(record, "provider record");
   const output = {
     key,
+    ...sequenceFields(input.sequence),
     kind: requireKind(input.kind, "record.kind"),
     eventTime: requireFiniteNumber(input.eventTime, "record.eventTime"),
     receivedAt: requireFiniteNumber(input.receivedAt, "record.receivedAt"),

@@ -399,6 +399,7 @@ const createOperationFingerprint = (command, encodedValue) => {
     command.valuePresent ? encodedValue : "",
     command.reason !== undefined,
     command.reason ?? "",
+    ...(command.sequence === undefined ? [] : [command.sequence]),
   ]);
   return createHash("sha256").update(identity, "utf8").digest("hex");
 };

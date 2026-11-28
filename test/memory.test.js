@@ -293,3 +293,24 @@ test("memory provider rejects a non-finite clock result when it is used", async 
     /clock result/,
   );
 });
+
+test("a per-key sequence survives clock reversal, replay and terminal barriers", async () => {
+  const { store } = makeStore();
+  const input = { key: "sensor", kind: "upsert", eventTime: 100 };
+  await store.transition(input);
+  assert.equal((await store.transition({ ...input, eventTime: 99, sequence: 0 })).status, "stale");
+  await store.transition({ ...input, sequence: 0 });
+  const end = { ...input, kind: "terminal", eventTime: 99, sequence: 1, operationId: "end" };
+  assert.equal((await store.transition(end)).status, "applied");
+  assert.equal((await store.transition(end)).status, "replayed");
+  await assert.rejects(store.transition({ ...end, sequence: 2 }), OperationIdConflictError);
+  for (const sequence of [undefined, 0, 1]) {
+    assert.equal((await store.transition({ ...input, sequence })).status, "blocked-by-terminal");
+  }
+  await store.transition({ ...input, sequence: Number.MAX_SAFE_INTEGER });
+  assert.equal((await store.get(input.key)).sequence, Number.MAX_SAFE_INTEGER);
+  assert.equal((await store.transition(input)).status, "stale");
+  for (const sequence of [-1, 0.1, null, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(store.transition({ ...input, sequence }), /sequence/);
+  }
+});

@@ -188,6 +188,17 @@ test("live Redis executes transition, persistence, restart, and corruption contr
     assert.equal(await cli("HGET", redisKey, "kind"), "terminal");
     assert.equal(await cli("HGET", redisKey, "event_time"), "10");
   }
+  const resumed = { key, kind: "upsert", eventTime: 11, sequence: 0 };
+  assert.equal((await restartedStore.transition(resumed)).status, "applied");
+  const ended = { ...resumed, kind: "terminal", eventTime: 9, sequence: Number.MAX_SAFE_INTEGER, operationId: "seq-end" };
+  assert.equal((await restartedStore.transition(ended)).status, "applied");
+  assert.equal((await firstStore.transition(ended)).status, "replayed");
+  await assert.rejects(firstStore.transition({ ...ended, sequence: 1 }), OperationIdConflictError);
+  assert.equal((await firstStore.transition({ key, kind: "upsert", eventTime: 99 })).status, "blocked-by-terminal");
+  assert.equal((await firstStore.get(key)).sequence, Number.MAX_SAFE_INTEGER);
+  await cli("HDEL", redisKey, "sequence");
+  await assert.rejects(firstStore.transition(resumed), CorruptStateError);
+  await assert.rejects(firstStore.get(key), CorruptStateError);
   await cli("HSET", redisKey, "schema", "invalid");
   await assert.rejects(
     restartedStore.transition({

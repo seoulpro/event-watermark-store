@@ -15,12 +15,14 @@ export type DecisionStatus = Exclude<TransitionStatus, "replayed">;
 export interface Watermark {
   readonly kind: TransitionKind;
   readonly eventTime: number;
+  readonly sequence?: number;
 }
 
 export interface UpsertTransition<V> {
   readonly key: string;
   readonly kind: "upsert";
   readonly eventTime: number;
+  readonly sequence?: number;
   readonly receivedAt?: number;
   readonly value?: V;
   readonly reason?: string;
@@ -31,6 +33,7 @@ export interface TerminalTransition {
   readonly key: string;
   readonly kind: "terminal";
   readonly eventTime: number;
+  readonly sequence?: number;
   readonly receivedAt?: number;
   readonly value?: never;
   readonly reason?: string;
@@ -43,6 +46,7 @@ export interface ProviderTransition<V> {
   readonly key: string;
   readonly kind: TransitionKind;
   readonly eventTime: number;
+  readonly sequence?: number;
   readonly receivedAt: number;
   readonly valuePresent: boolean;
   readonly value: V | undefined;
@@ -62,6 +66,7 @@ export interface UpsertRecord<V> {
   readonly key: string;
   readonly kind: "upsert";
   readonly eventTime: number;
+  readonly sequence?: number;
   readonly receivedAt: number;
   readonly value?: V;
   readonly reason?: string;
@@ -72,6 +77,7 @@ export interface TerminalRecord {
   readonly key: string;
   readonly kind: "terminal";
   readonly eventTime: number;
+  readonly sequence?: number;
   readonly receivedAt: number;
   readonly value?: never;
   readonly reason?: string;

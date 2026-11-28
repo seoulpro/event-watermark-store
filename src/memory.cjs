@@ -32,13 +32,16 @@ const createMonotonicClock = (clock) => {
 };
 
 const watermarkOf = (record) =>
-  record ? Object.freeze({ kind: record.kind, eventTime: record.eventTime }) : null;
+  record ? Object.freeze({
+    kind: record.kind,
+    eventTime: record.eventTime,
+    ...(record.sequence !== undefined && { sequence: record.sequence }),
+  }) : null;
 
 const publicRecordOf = (record) => {
   if (!record) return null;
   const output = {
-    kind: record.kind,
-    eventTime: record.eventTime,
+    ...watermarkOf(record),
     receivedAt: record.receivedAt,
   };
   if (record.operationId !== undefined) output.operationId = record.operationId;
@@ -112,7 +115,7 @@ const createMemoryEventWatermarkProvider = ({
 
     const status = decideTransition({
       current: previous,
-      incoming: { kind: command.kind, eventTime: command.eventTime },
+      incoming: command,
     });
 
     if (status === "stale" || status === "blocked-by-terminal") {
@@ -129,6 +132,7 @@ const createMemoryEventWatermarkProvider = ({
     const record = {
       kind: command.kind,
       eventTime: command.eventTime,
+      sequence: command.sequence,
       receivedAt: command.receivedAt,
       operationId: command.operationId,
       operationFingerprint,
